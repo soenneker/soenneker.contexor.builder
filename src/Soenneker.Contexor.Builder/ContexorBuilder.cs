@@ -68,31 +68,33 @@ public sealed class ContexorBuilder(IFileUtil fileUtil, IDirectoryUtil directory
             ProtocolEmitter.ImportDefinitions(item.Definitions, combined);
         }
         var document = new JsonObject { ["definitions"] = combined };
-        ContexorBuildResult result = Generate(document.ToJsonString(), options, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        ContexorBuildResult result = new ProtocolEmitter(document, options ?? new ContexorBuilderOptions(), jsonSchemaToCSharp, cancellationToken).Generate();
         result = result with { Diagnostics = result.Diagnostics.Append($"Loaded {inputs.Count} schema files; primary input: {primary.Path}. Other inputs supplement missing definitions.").ToArray() };
-        await WriteFiles(result, output, options, inputs.Select(p => p.Path).ToArray(), cancellationToken).NoSync();
+        await WriteFiles(result, output, options, inputs.Select(static p => p.Path).ToHashSet(StringComparer.OrdinalIgnoreCase), cancellationToken).NoSync();
         return result;
     }
 
     private async ValueTask WriteFiles(ContexorBuildResult result, string output, ContexorBuilderOptions? options,
-        IReadOnlyList<string> inputs, CancellationToken cancellationToken)
+        IReadOnlyCollection<string> inputs, CancellationToken cancellationToken)
     {
-        foreach (string relativePath in result.Files.Keys)
+        string root = Path.EndsInDirectorySeparator(output) ? output : output + Path.DirectorySeparatorChar;
+        var outputs = new List<(string Path, string Contents)>(result.Files.Count);
+        foreach ((string relativePath, string contents) in result.Files)
         {
             string path = Path.GetFullPath(Path.Combine(output, relativePath));
-            if (inputs.Contains(path, StringComparer.OrdinalIgnoreCase))
+            if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Generated path escaped the output directory.");
+            if (inputs is HashSet<string> paths ? paths.Contains(path) : inputs.Contains(path, StringComparer.OrdinalIgnoreCase))
                 throw new IOException("Output would overwrite the input schema.");
             if ((await fileUtil.Exists(path, cancellationToken).NoSync()) && options?.Overwrite != true)
                 throw new IOException($"Output file already exists: {path}. Set Overwrite to replace generated files.");
+            outputs.Add((path, contents));
         }
 
-        foreach ((string relativePath, string contents) in result.Files)
+        foreach ((string path, string contents) in outputs)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string path = Path.GetFullPath(Path.Combine(output, relativePath));
-            if (!path.StartsWith(output.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Generated path escaped the output directory.");
             if (options?.Overwrite == true)
             {
                 await fileUtil.WriteAtomically(path, contents, cancellationToken: cancellationToken).NoSync();

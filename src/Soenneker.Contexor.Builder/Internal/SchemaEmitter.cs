@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
+using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using System.Threading;
 using Soenneker.JsonSchema.ToCSharp;
@@ -23,36 +23,51 @@ internal sealed class SchemaEmitter
             options.ClientName.StartsWith("IOptional", StringComparison.Ordinal))
             throw new ArgumentException("The client name conflicts with generated infrastructure.", nameof(options.ClientName));
         _options = options;
-        var schema = (JsonObject)document.DeepClone();
-        JsonObject definitions = schema["definitions"]!.AsObject();
-        foreach ((string name, JsonNode? node) in document["definitions"]!.AsObject())
+        JsonObject definitions = document["definitions"]!.AsObject();
+        var names = new HashSet<string>(definitions.Count, StringComparer.Ordinal);
+        var parameters = new List<(JsonObject Properties, string Name)>();
+        foreach ((string name, JsonNode? node) in definitions)
+        {
+            names.Add(name);
             if (node != null) _pointers[node] = Pointer(name);
+        }
 
         // Give inline protocol parameters a public type mapping, and make envelopes
         // reference that same model so optional converter registrations also agree.
-        var names = definitions.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
         foreach (string group in new[] { "ClientRequest", "ClientNotification", "ServerNotification", "ServerRequest" })
         {
             if (document["definitions"]![group] is not JsonObject original) continue;
-            JsonObject copy = definitions[group]!.AsObject();
-            JsonObject[] originals = original["oneOf"] is JsonArray branches ? branches.Select(b => b!.AsObject()).ToArray() : [original];
-            JsonObject[] copies = copy["oneOf"] is JsonArray cloned ? cloned.Select(b => b!.AsObject()).ToArray() : [copy];
-            for (int i = 0; i < originals.Length; i++)
+            JsonArray? branches = original["oneOf"] as JsonArray;
+            int count = branches?.Count ?? 1;
+            for (int i = 0; i < count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                JsonNode? parameter = originals[i]["properties"]?["params"];
+                JsonObject envelope = branches == null ? original : branches[i]!.AsObject();
+                JsonNode? properties = envelope["properties"];
+                JsonNode? parameter = properties?["params"];
                 if (parameter == null || parameter["type"]?.ToString() == "null") continue;
-                JsonNode? method = originals[i]["properties"]?["method"];
+                JsonNode? method = properties?["method"];
                 string wire = method?["const"]?.GetValue<string>() ?? method?["enum"]?[0]?.GetValue<string>() ?? group;
                 string name = CSharpNames.Unique(CSharpNames.Identifier(wire) + "Params", names);
-                definitions[name] = parameter.DeepClone();
                 string pointer = Pointer(name);
                 _pointers[parameter] = pointer;
-                copies[i]["properties"]!["params"] = new JsonObject { ["$ref"] = pointer };
+                properties!["params"] = new JsonObject { ["$ref"] = pointer };
+                definitions[name] = parameter;
+                parameters.Add((properties.AsObject(), name));
             }
         }
-        schema["$ref"] = Pointer("ClientRequest");
-        _result = jsonSchemaToCSharp.Generate(schema.ToJsonString(), new JsonSchemaToCSharpOptions
+        document["$ref"] = Pointer("ClientRequest");
+        string json = document.ToJsonString();
+        // Restore the original parameter references for protocol response inference.
+        for (int i = parameters.Count - 1; i >= 0; i--)
+        {
+            (JsonObject properties, string name) = parameters[i];
+            JsonNode? parameter = definitions[name];
+            definitions.Remove(name);
+            properties["params"] = parameter;
+        }
+
+        _result = jsonSchemaToCSharp.Generate(json, new JsonSchemaToCSharpOptions
         {
             Namespace = options.Namespace,
             FailOnUntypedSchemas = options.FailOnUntypedSchemas,
@@ -84,11 +99,13 @@ internal sealed class SchemaEmitter
 
     private static string Pointer(string name) => "#/definitions/" + name.Replace("~", "~0").Replace("/", "~1");
 
-    internal static string Template(string name)
+    private static readonly ConcurrentDictionary<string, string> _templates = new(StringComparer.Ordinal);
+
+    internal static string Template(string name) => _templates.GetOrAdd(name, static key =>
     {
-        using Stream stream = typeof(SchemaEmitter).Assembly.GetManifestResourceStream("Contexor.Templates." + name + ".txt")
-            ?? throw new InvalidOperationException("Missing generation template: " + name);
+        using Stream stream = typeof(SchemaEmitter).Assembly.GetManifestResourceStream("Contexor.Templates." + key + ".txt")
+            ?? throw new InvalidOperationException("Missing generation template: " + key);
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
-    }
+    });
 }

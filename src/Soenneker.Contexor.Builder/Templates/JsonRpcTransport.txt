@@ -56,15 +56,16 @@ public abstract class JsonRpcTransport : IJsonRpcTransport
     public async ValueTask WriteResponse(JsonElement response, CancellationToken cancellationToken = default)
     {
         ThrowIfClosed();
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
-        using var lease = await _writeLock.Acquire(linked.Token).NoSync();
+        using var linked = cancellationToken.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token) : null;
+        CancellationToken token = linked?.Token ?? _lifetime.Token;
+        using var lease = await _writeLock.Acquire(token).NoSync();
         try
         {
             ThrowIfClosed();
             using var buffer = new PooledJsonBuffer();
             using (var writer = new Utf8JsonWriter(buffer)) response.WriteTo(writer);
             if (LineDelimited) { buffer.GetSpan(1)[0] = (byte)'\n'; buffer.Advance(1); }
-            await WriteMessage(buffer.WrittenMemory, linked.Token).NoSync();
+            await WriteMessage(buffer.WrittenMemory, token).NoSync();
         }
         catch (Exception error)
         {
@@ -77,6 +78,24 @@ public abstract class JsonRpcTransport : IJsonRpcTransport
     {
         await foreach (var message in _incoming.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false)) yield return message;
     }
+    internal static void CheckNames(JsonElement message)
+    {
+        int seen = 0;
+        HashSet<string>? extensions = null;
+        foreach (JsonProperty property in message.EnumerateObject())
+        {
+            int bit = property.NameEquals("id"u8) ? 1 :
+                property.NameEquals("jsonrpc"u8) ? 2 :
+                property.NameEquals("method"u8) ? 4 :
+                property.NameEquals("params"u8) ? 8 :
+                property.NameEquals("result"u8) ? 16 :
+                property.NameEquals("error"u8) ? 32 : 0;
+            if (bit == 0 ? !(extensions ??= new(StringComparer.Ordinal)).Add(property.Name) : (seen & bit) != 0)
+                throw new JsonRpcProtocolException("Duplicate envelope member: " + property.Name);
+            seen |= bit;
+        }
+    }
+
     private async Task ReadLoop()
     {
         Exception? failure = null;
@@ -84,12 +103,9 @@ public abstract class JsonRpcTransport : IJsonRpcTransport
         {
             while (await ReadMessage(_lifetime.Token).NoSync() is { } text)
             {
-                using var document = JsonDocument.Parse(text);
-                JsonElement message = document.RootElement.Clone();
+                JsonElement message = JsonElement.Parse(text);
                 if (message.ValueKind != JsonValueKind.Object) throw new JsonRpcProtocolException("RPC frames must contain an object.");
-                var names = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var property in message.EnumerateObject())
-                    if (!names.Add(property.Name)) throw new JsonRpcProtocolException("Duplicate envelope member: " + property.Name);
+                CheckNames(message);
                 if (message.TryGetProperty("method", out _))
                     await _incoming.Writer.WriteAsync(message, _lifetime.Token).NoSync();
                 else if (message.TryGetProperty("id", out var id))

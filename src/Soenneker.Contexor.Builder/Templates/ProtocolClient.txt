@@ -37,10 +37,11 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
     private async ValueTask<T> Invoke<T, TParams>(string method, TParams parameters, bool includeParameters, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+        using var linked = cancellationToken.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken) : null;
+        CancellationToken token = linked?.Token ?? _lifetime.Token;
         string id = Guid.NewGuid().ToString("N");
-        var response = await _transport.Send(CreateRequest(method, id, parameters, includeParameters), false, linked.Token).NoSync();
-        linked.Token.ThrowIfCancellationRequested();
+        var response = await _transport.Send(CreateRequest(method, id, parameters, includeParameters), false, token).NoSync();
+        token.ThrowIfCancellationRequested();
         JsonElement result = ReadResponse(response, id);
         if (result.ValueKind == JsonValueKind.Null && default(T) is null && typeof(T) != typeof(JsonElement))
             throw new JsonRpcProtocolException("RPC result cannot be null.");
@@ -49,17 +50,13 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
     private async ValueTask Notify<TParams>(string method, TParams parameters, bool includeParameters, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
-        if (await _transport.Send(CreateRequest(method, null, parameters, includeParameters), true, linked.Token).NoSync() is not null)
+        using var linked = cancellationToken.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken) : null;
+        CancellationToken token = linked?.Token ?? _lifetime.Token;
+        if (await _transport.Send(CreateRequest(method, null, parameters, includeParameters), true, token).NoSync() is not null)
             throw new JsonRpcProtocolException("A notification must not have a response.");
     }
-    private static readonly JsonElement NullElement = ParseLiteral("null");
-    private static readonly JsonElement EmptyObject = ParseLiteral("{}");
-    private static JsonElement ParseLiteral(string json)
-    {
-        using var document = JsonDocument.Parse(json);
-        return document.RootElement.Clone();
-    }
+    private static readonly JsonElement NullElement = JsonElement.Parse("null"u8);
+    private static readonly JsonElement EmptyObject = JsonElement.Parse("{}"u8);
     private JsonElement CreateRequest<TParams>(string method, string? id, TParams parameters, bool includeParameters)
     {
         using var buffer = new PooledJsonBuffer();
@@ -72,8 +69,7 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
             if (includeParameters) { writer.WritePropertyName("params"u8); JsonSerializer.Serialize(writer, parameters, JsonTypes.Get<TParams>(_options)); }
             writer.WriteEndObject();
         }
-        using var document = JsonDocument.Parse(buffer.WrittenMemory);
-        return document.RootElement.Clone();
+        return JsonElement.Parse(buffer.WrittenMemory.Span);
     }
     private static JsonElement CreateResponse(JsonElement id, JsonElement result, Exception? exception)
     {
@@ -94,17 +90,14 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
             }
             writer.WriteEndObject();
         }
-        using var document = JsonDocument.Parse(buffer.WrittenMemory);
-        return document.RootElement.Clone();
+        return JsonElement.Parse(buffer.WrittenMemory.Span);
     }
     private static void CheckEnvelope(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object) throw new JsonRpcProtocolException("Expected an RPC object.");
-        var names = new System.Collections.Generic.HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in root.EnumerateObject())
-            if (!names.Add(property.Name)) throw new JsonRpcProtocolException("Duplicate envelope member: " + property.Name);
+        JsonRpcTransport.CheckNames(root);
         bool hasVersion = root.TryGetProperty("jsonrpc", out var version);
-        if ((IncludeVersion && !hasVersion) || (hasVersion && (version.ValueKind != JsonValueKind.String || version.GetString() != "2.0")))
+        if ((IncludeVersion && !hasVersion) || (hasVersion && (version.ValueKind != JsonValueKind.String || !version.ValueEquals("2.0"u8))))
             throw new JsonRpcProtocolException("Expected JSON-RPC version 2.0.");
     }
     private static JsonElement ReadResponse(JsonElement? response, string expectedId)
@@ -112,7 +105,7 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
         if (response is not { } root) throw new JsonRpcProtocolException("Response is missing.");
         CheckEnvelope(root);
         if (!root.TryGetProperty("id", out var id)) throw new JsonRpcProtocolException("Response ID is missing.");
-        bool matchingId = id.ValueKind == JsonValueKind.String && id.GetString() == expectedId;
+        bool matchingId = id.ValueKind == JsonValueKind.String && id.ValueEquals(expectedId);
         bool hasResult = root.TryGetProperty("result", out var result);
         bool hasError = root.TryGetProperty("error", out var error);
         if (hasResult == hasError) throw new JsonRpcProtocolException("Response must contain exactly one of result or error.");
@@ -127,7 +120,7 @@ public sealed class @@CLIENT@@ : I@@CLIENT@@
                 if (!names.Add(property.Name)) throw new JsonRpcProtocolException("Duplicate error member.");
             if (!matchingId && !(id.ValueKind == JsonValueKind.Null && codeValue is -32700 or -32600))
                 throw new JsonRpcProtocolException("Response ID does not match the request.");
-            throw new JsonRpcException(codeValue, message.GetString()!, error.TryGetProperty("data", out var data) ? data.Clone() : null);
+            throw new JsonRpcException(codeValue, message.GetString()!, error.TryGetProperty("data", out var data) ? data : null);
         }
         if (!matchingId) throw new JsonRpcProtocolException("Response ID does not match the request.");
         return result;

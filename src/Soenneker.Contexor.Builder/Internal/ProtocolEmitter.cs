@@ -39,13 +39,21 @@ internal sealed class ProtocolEmitter
     {
         var imports = new List<(string Name, string Path, JsonNode Schema)>();
         Collect(source, "#/definitions/", imports);
-        Dictionary<string, string> references = imports.ToDictionary(p => p.Path, p => "#/definitions/" + Escape(p.Name), StringComparer.Ordinal);
+        var references = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var import in imports)
+        {
+            string target = "#/definitions/" + Escape(import.Name);
+            if (target != import.Path)
+                references.Add(import.Path, target);
+        }
         foreach ((string Name, string Path, JsonNode Schema) import in imports)
         {
             if (destination.ContainsKey(import.Name)) continue;
-            JsonNode clone = import.Schema.DeepClone();
-            RewriteReferences(clone, references);
-            destination[import.Name] = clone;
+            // Imports come from private, single-use parse trees. Detach without shifting sibling indices.
+            import.Schema.Parent!.AsObject()[import.Name] = null;
+            if (references.Count != 0)
+                RewriteReferences(import.Schema, references);
+            destination[import.Name] = import.Schema;
         }
     }
 
@@ -64,7 +72,7 @@ internal sealed class ProtocolEmitter
         if (node is JsonObject obj)
         {
             if (obj["$ref"] is JsonValue value && references.TryGetValue(value.GetValue<string>(), out string? replacement)) obj["$ref"] = replacement;
-            foreach (JsonNode? child in obj.Select(p => p.Value)) if (child != null) RewriteReferences(child, references);
+            foreach ((_, JsonNode? child) in obj) if (child != null) RewriteReferences(child, references);
         }
         else if (node is JsonArray array) foreach (JsonNode? child in array) if (child != null) RewriteReferences(child, references);
     }
@@ -88,18 +96,28 @@ internal sealed class ProtocolEmitter
                 if (!wireNames.Add(wire)) throw new ArgumentException("Duplicate method in " + group + ": " + wire);
                 bool request = group.EndsWith("Request", StringComparison.Ordinal);
                 JsonObject properties = envelope["properties"]!.AsObject();
-                HashSet<string> required = (envelope["required"] as JsonArray)?.Select(n => n!.GetValue<string>()).ToHashSet() ?? [];
-                if (request && !required.Contains("id")) throw new ArgumentException("Request must require id: " + wire);
+                bool requiresId = false, requiresParams = false;
+                if (envelope["required"] is JsonArray required)
+                {
+                    foreach (JsonNode? field in required)
+                    {
+                        string key = field!.GetValue<string>();
+                        requiresId |= key == "id";
+                        requiresParams |= key == "params";
+                    }
+                }
+                if (request && !requiresId) throw new ArgumentException("Request must require id: " + wire);
                 JsonNode? parameter = properties["params"];
                 bool hasParams = parameter != null && parameter["type"]?.ToString() != "null";
-                string parameterType = hasParams ? models.GetType(parameter!, CSharpNames.Identifier(wire) + "Params") : "global::System.Text.Json.JsonElement";
-                string? responseType = request ? models.GetType(ResponseSchema(wire, parameter), CSharpNames.Identifier(wire) + "Response") : null;
-                string name = CSharpNames.Unique(CSharpNames.Identifier(wire) + (group.StartsWith("Client", StringComparison.Ordinal) ? "" : request ? "Handler" : "Received"), names);
+                string identifier = CSharpNames.Identifier(wire);
+                string parameterType = hasParams ? models.GetType(parameter!, identifier + "Params") : "global::System.Text.Json.JsonElement";
+                string? responseType = request ? models.GetType(ResponseSchema(wire, parameter), identifier + "Response") : null;
+                string name = CSharpNames.Unique(identifier + (group.StartsWith("Client", StringComparison.Ordinal) ? "" : request ? "Handler" : "Received"), names);
                 string description = CSharpNames.Xml(envelope["description"]?.ToString() ?? wire);
                 signatures.AppendLine("    /// <summary>" + description + "</summary>");
                 if (group.StartsWith("Client", StringComparison.Ordinal))
                 {
-                    bool optional = hasParams && !required.Contains("params");
+                    bool optional = hasParams && !requiresParams;
 
                     string argumentType = optional ? "Optional<" + parameterType + ">" : parameterType;
                     string argument = hasParams ? argumentType + " parameters" + (optional ? " = default" : "") + ", " : "";
@@ -107,7 +125,7 @@ internal sealed class ProtocolEmitter
                     string signature = returnType + " " + name + "(" + argument + "global::System.Threading.CancellationToken cancellationToken = default)";
                     signatures.AppendLine("    " + signature + ";");
                     string payload = hasParams ? (optional ? "parameters.IsDefined ? parameters.Value : default!" : "parameters") : "NullElement";
-                    string includeParameters = hasParams ? (optional ? "parameters.IsDefined" : "true") : required.Contains("params") ? "true" : "false";
+                    string includeParameters = hasParams ? (optional ? "parameters.IsDefined" : "true") : requiresParams ? "true" : "false";
                     methods.AppendLine("    public " + signature + "\n    {\n        cancellationToken.ThrowIfCancellationRequested();");
                     if (hasParams && !optional && !parameterType.EndsWith('?')) methods.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(parameters);");
                     methods.AppendLine("        return " + (request ? "Invoke<" + responseType + ", " + parameterType + ">" : "Notify<" + parameterType + ">") + "(" + CSharpNames.Literal(wire) + ", " + payload + ", " + includeParameters + ", cancellationToken);\n    }");
@@ -134,10 +152,7 @@ internal sealed class ProtocolEmitter
         ContexorBuildResult result = models.Finish();
         var files = new Dictionary<string, string>(result.Files, StringComparer.Ordinal)
         {
-            [_options.ClientName + ".cs"] = SchemaEmitter.Template("ProtocolClient").Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
-                .Replace("@@SIGNATURES@@", signatures.ToString()).Replace("@@METHODS@@", methods.ToString())
-                .Replace("@@NOTIFICATIONS@@", notifications.ToString()).Replace("@@REQUESTS@@", requests.ToString())
-                .Replace("@@VERSION@@", _options.OmitJsonRpcVersion ? "false" : "true"),
+            [_options.ClientName + ".cs"] = RenderClient(methods, notifications, requests),
             ["JsonRpcTransport.cs"] = SchemaEmitter.Template("JsonRpcTransport").Replace("@@NAMESPACE@@", _options.Namespace)
         };
         files["Abstract/I" + _options.ClientName + ".cs"] = SchemaEmitter.Template("IProtocolClient")
@@ -152,6 +167,27 @@ internal sealed class ProtocolEmitter
             .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
             .Replace("@@PACKAGES@@", packages.ToString().TrimEnd());
         return result with { Files = new ReadOnlyDictionary<string, string>(files), Diagnostics = result.Diagnostics.Concat(_diagnostics).ToArray() };
+    }
+
+    private string RenderClient(PooledStringBuilder methods, PooledStringBuilder notifications, PooledStringBuilder requests)
+    {
+        string template = SchemaEmitter.Template("ProtocolClient")
+            .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
+            .Replace("@@VERSION@@", _options.OmitJsonRpcVersion ? "false" : "true");
+        using var source = new PooledStringBuilder(template.Length + methods.Length + notifications.Length + requests.Length);
+        int offset = 0;
+        foreach (string marker in new[] { "@@METHODS@@", "@@NOTIFICATIONS@@", "@@REQUESTS@@" })
+        {
+            int index = template.IndexOf(marker, offset, StringComparison.Ordinal);
+            source.Append(template.AsSpan(offset, index - offset));
+            if (marker == "@@METHODS@@") source.Append(methods.AsSpan());
+            else if (marker == "@@NOTIFICATIONS@@") source.Append(notifications.AsSpan());
+            else source.Append(requests.AsSpan());
+            offset = index + marker.Length;
+        }
+
+        source.Append(template.AsSpan(offset));
+        return source.ToString();
     }
 
     private IEnumerable<JsonObject> Envelopes(string group)
