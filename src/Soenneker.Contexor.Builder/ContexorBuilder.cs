@@ -57,13 +57,21 @@ public sealed class ContexorBuilder(IFileUtil fileUtil, IDirectoryUtil directory
             inputs.Add((path, definitions, flatCount));
         }
         if (inputs.Count == 0) throw new ArgumentException("No JSON schemas found in " + input, nameof(schemaDirectory));
-        (string Path, JsonObject Definitions, int FlatCount) primary = inputs.Where(p => p.Definitions.ContainsKey("ClientRequest"))
-                                                                             .OrderByDescending(p => p.FlatCount).ThenBy(p => p.Path, StringComparer.Ordinal).FirstOrDefault();
+        inputs.Sort(static (left, right) =>
+        {
+            int order = right.FlatCount.CompareTo(left.FlatCount);
+            return order != 0 ? order : StringComparer.Ordinal.Compare(left.Path, right.Path);
+        });
+        var primary = inputs.Find(static item => item.Definitions.ContainsKey("ClientRequest"));
         if (primary.Definitions == null) throw new ArgumentException("The schema directory must define ClientRequest.", nameof(schemaDirectory));
         var combined = new JsonObject();
         ProtocolEmitter.ImportDefinitions(primary.Definitions, combined);
-        foreach ((string Path, JsonObject Definitions, int FlatCount) item in inputs.Where(p => p.Path != primary.Path).OrderByDescending(p => p.FlatCount).ThenBy(p => p.Path, StringComparer.Ordinal))
+        var inputPaths = new HashSet<string>(inputs.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var item in inputs)
         {
+            inputPaths.Add(item.Path);
+            if (item.Path == primary.Path)
+                continue;
             cancellationToken.ThrowIfCancellationRequested();
             ProtocolEmitter.ImportDefinitions(item.Definitions, combined);
         }
@@ -71,7 +79,7 @@ public sealed class ContexorBuilder(IFileUtil fileUtil, IDirectoryUtil directory
         cancellationToken.ThrowIfCancellationRequested();
         ContexorBuildResult result = new ProtocolEmitter(document, options ?? new ContexorBuilderOptions(), jsonSchemaToCSharp, cancellationToken).Generate();
         result = result with { Diagnostics = result.Diagnostics.Append($"Loaded {inputs.Count} schema files; primary input: {primary.Path}. Other inputs supplement missing definitions.").ToArray() };
-        await WriteFiles(result, output, options, inputs.Select(static p => p.Path).ToHashSet(StringComparer.OrdinalIgnoreCase), cancellationToken).NoSync();
+        await WriteFiles(result, output, options, inputPaths, cancellationToken).NoSync();
         return result;
     }
 

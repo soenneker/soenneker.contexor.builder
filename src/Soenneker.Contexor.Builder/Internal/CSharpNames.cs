@@ -5,7 +5,6 @@ using Soenneker.Utils.PooledStringBuilders;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Char;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace Soenneker.Contexor.Builder.Internal;
 
@@ -19,13 +18,43 @@ internal static class CSharpNames
     internal static void Validate(string name, string parameter, bool allowDots = false)
     {
         name.ThrowIfNullOrWhiteSpace(parameter);
-        foreach (string part in allowDots ? name.Split('.') : [name])
-            if (!Regex.IsMatch(part, @"\A[A-Za-z_][A-Za-z0-9_]*\z") || _keywords.Contains(part))
+        ReadOnlySpan<char> text = name;
+        if (!allowDots)
+        {
+            if (!IsIdentifier(text))
                 throw new ArgumentException($"'{name}' is not a supported C# identifier.", parameter);
+            return;
+        }
+
+        foreach (Range range in text.Split('.'))
+        {
+            if (!IsIdentifier(text[range]))
+                throw new ArgumentException($"'{name}' is not a supported C# identifier.", parameter);
+        }
     }
+
+    private static bool IsIdentifier(ReadOnlySpan<char> part)
+    {
+        if (part.IsEmpty || part[0] != '_' && !char.IsAsciiLetter(part[0]))
+            return false;
+
+        foreach (char c in part[1..])
+        {
+            if (c != '_' && !char.IsAsciiLetterOrDigit(c))
+                return false;
+        }
+
+        return !_keywords.GetAlternateLookup<ReadOnlySpan<char>>().Contains(part);
+    }
+
+    private static readonly System.Buffers.SearchValues<char> _lettersAndDigits =
+        System.Buffers.SearchValues.Create("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
 
     internal static string Identifier(string value)
     {
+        if (value.Length != 0 && char.IsAsciiLetterUpper(value[0]) && value.AsSpan().IndexOfAnyExcept(_lettersAndDigits) < 0)
+            return value;
+
         using var result = new PooledStringBuilder(value.Length + 1);
         bool upper = true;
         foreach (char c in value)
