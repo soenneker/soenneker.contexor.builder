@@ -48,7 +48,7 @@
     <ItemGroup>
         <EmbeddedResource Include="Templates\*.txt" LogicalName="Contexor.Templates.%(Filename)%(Extension)" />
         <PackageReference Include="Soenneker.JsonSchema.ToCSharp" Version="11.0.134" />
-        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1023" />
+        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1025" />
     </ItemGroup>
     <ItemGroup>
     </ItemGroup>
