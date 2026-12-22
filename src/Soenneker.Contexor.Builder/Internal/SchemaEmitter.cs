@@ -82,9 +82,13 @@ internal sealed class SchemaEmitter
         return _result.NamedTypes[pointer];
     }
 
-    internal ContexorBuildResult Finish()
+    internal string GetNamedType(string name) => _result.NamedTypes[Pointer(name)];
+
+    internal ContexorBuildResult Finish(out Dictionary<string, string> files)
     {
-        var files = new Dictionary<string, string>(_result.Files, StringComparer.Ordinal);
+        files = new Dictionary<string, string>(_result.Files.Count + 10, StringComparer.Ordinal);
+        foreach ((string path, string content) in _result.Files)
+            files.Add(path, content);
         // Preserve the existing public serialization context name.
         foreach (string name in new[] { "SchemaJsonContext.cs", "JsonTypes.cs", "JsonTypeCache.cs" })
         {

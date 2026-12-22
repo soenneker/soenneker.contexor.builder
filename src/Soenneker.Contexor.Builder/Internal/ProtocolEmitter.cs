@@ -88,12 +88,13 @@ internal sealed class ProtocolEmitter
         { _options.ClientName, "DisposeAsync", "Completion", "UnknownNotification", "Dispatch", "Invoke", "Notify", "ReadResponse", "CreateRequest", "SendNotification" };
         foreach (string group in new[] { "ClientRequest", "ClientNotification", "ServerNotification", "ServerRequest" })
         {
-            var wireNames = new HashSet<string>(StringComparer.Ordinal);
+            string? previousWire = null;
             foreach (JsonObject envelope in Envelopes(group).OrderBy(e => WireName(e), StringComparer.Ordinal))
             {
                 _ct.ThrowIfCancellationRequested();
                 string wire = WireName(envelope);
-                if (!wireNames.Add(wire)) throw new ArgumentException("Duplicate method in " + group + ": " + wire);
+                if (wire == previousWire) throw new ArgumentException("Duplicate method in " + group + ": " + wire);
+                previousWire = wire;
                 bool request = group.EndsWith("Request", StringComparison.Ordinal);
                 JsonObject properties = envelope["properties"]!.AsObject();
                 bool requiresId = false, requiresParams = false;
@@ -111,10 +112,12 @@ internal sealed class ProtocolEmitter
                 bool hasParams = parameter != null && parameter["type"]?.ToString() != "null";
                 string identifier = CSharpNames.Identifier(wire);
                 string parameterType = hasParams ? models.GetType(parameter!, identifier + "Params") : "global::System.Text.Json.JsonElement";
-                string? responseType = request ? models.GetType(ResponseSchema(wire, parameter), identifier + "Response") : null;
+                string? responseType = request ? models.GetNamedType(ResponseSchemaName(wire, parameter)) : null;
                 string name = CSharpNames.Unique(identifier + (group.StartsWith("Client", StringComparison.Ordinal) ? "" : request ? "Handler" : "Received"), names);
                 string description = CSharpNames.Xml(envelope["description"]?.ToString() ?? wire);
-                signatures.AppendLine("    /// <summary>" + description + "</summary>");
+                signatures.Append("    /// <summary>");
+                signatures.Append(description);
+                signatures.AppendLine("</summary>");
                 if (group.StartsWith("Client", StringComparison.Ordinal))
                 {
                     bool optional = hasParams && !requiresParams;
@@ -123,46 +126,89 @@ internal sealed class ProtocolEmitter
                     string argument = hasParams ? argumentType + " parameters" + (optional ? " = default" : "") + ", " : "";
                     string returnType = request ? "global::System.Threading.Tasks.ValueTask<" + responseType + ">" : "global::System.Threading.Tasks.ValueTask";
                     string signature = returnType + " " + name + "(" + argument + "global::System.Threading.CancellationToken cancellationToken = default)";
-                    signatures.AppendLine("    " + signature + ";");
+                    signatures.Append("    ");
+                    signatures.Append(signature);
+                    signatures.AppendLine(";");
                     string payload = hasParams ? (optional ? "parameters.IsDefined ? parameters.Value : default!" : "parameters") : "NullElement";
                     string includeParameters = hasParams ? (optional ? "parameters.IsDefined" : "true") : requiresParams ? "true" : "false";
-                    methods.AppendLine("    public " + signature + "\n    {\n        cancellationToken.ThrowIfCancellationRequested();");
+                    methods.Append("    public ");
+                    methods.Append(signature);
+                    methods.AppendLine("\n    {\n        cancellationToken.ThrowIfCancellationRequested();");
                     if (hasParams && !optional && !parameterType.EndsWith('?')) methods.AppendLine("        global::System.ArgumentNullException.ThrowIfNull(parameters);");
-                    methods.AppendLine("        return " + (request ? "Invoke<" + responseType + ", " + parameterType + ">" : "Notify<" + parameterType + ">") + "(" + CSharpNames.Literal(wire) + ", " + payload + ", " + includeParameters + ", cancellationToken);\n    }");
+                    methods.Append("        return ");
+                    if (request)
+                    {
+                        methods.Append("Invoke<");
+                        methods.Append(responseType);
+                        methods.Append(", ");
+                    }
+                    else
+                        methods.Append("Notify<");
+                    methods.Append(parameterType);
+                    methods.Append(">(");
+                    methods.Append(CSharpNames.Literal(wire));
+                    methods.Append(", ");
+                    methods.Append(payload);
+                    methods.Append(", ");
+                    methods.Append(includeParameters);
+                    methods.AppendLine(", cancellationToken);\n    }");
                 }
                 else if (request)
                 {
                     string handler = "global::System.Func<" + parameterType + ", global::System.Threading.CancellationToken, global::System.Threading.Tasks.ValueTask<" + responseType + ">>? " + name + " { get; set; }";
-                    signatures.AppendLine("    " + handler);
-                    methods.AppendLine("    public " + handler);
-                    requests.AppendLine("                case " + CSharpNames.Literal(wire) + ":\n                {\n                    var handler = " + name + ";\n                    if (handler is null) throw new JsonRpcException(-32601, \"No handler registered for \" + method);\n                    var result = await handler(global::System.Text.Json.JsonSerializer.Deserialize(parameters, JsonTypes.Get<" + parameterType + ">(_options))!, cancellationToken).NoSync();\n                    return global::System.Text.Json.JsonSerializer.SerializeToElement(result, JsonTypes.Get<" + responseType + ">(_options));\n                }");
+                    signatures.Append("    ");
+                    signatures.AppendLine(handler);
+                    methods.Append("    public ");
+                    methods.AppendLine(handler);
+                    requests.Append("                case ");
+                    requests.Append(CSharpNames.Literal(wire));
+                    requests.Append(":\n                {\n                    var handler = ");
+                    requests.Append(name);
+                    requests.Append(";\n                    if (handler is null) throw new JsonRpcException(-32601, \"No handler registered for \" + method);\n                    var result = await handler(global::System.Text.Json.JsonSerializer.Deserialize(parameters, JsonTypes.Get<");
+                    requests.Append(parameterType);
+                    requests.Append(">(_options))!, cancellationToken).NoSync();\n                    return global::System.Text.Json.JsonSerializer.SerializeToElement(result, JsonTypes.Get<");
+                    requests.Append(responseType);
+                    requests.AppendLine(">(_options));\n                }");
                 }
                 else
                 {
                     string eventSignature = "event global::System.Action<" + parameterType + ">? " + name + ";";
-                    signatures.AppendLine("    " + eventSignature);
-                    methods.AppendLine("    public " + eventSignature);
-                    notifications.AppendLine("                case " + CSharpNames.Literal(wire) + ":\n                    " + name + "?.Invoke(global::System.Text.Json.JsonSerializer.Deserialize(parameters, JsonTypes.Get<" + parameterType + ">(_options))!);\n                    break;");
+                    signatures.Append("    ");
+                    signatures.AppendLine(eventSignature);
+                    methods.Append("    public ");
+                    methods.AppendLine(eventSignature);
+                    notifications.Append("                case ");
+                    notifications.Append(CSharpNames.Literal(wire));
+                    notifications.Append(":\n                    ");
+                    notifications.Append(name);
+                    notifications.Append("?.Invoke(global::System.Text.Json.JsonSerializer.Deserialize(parameters, JsonTypes.Get<");
+                    notifications.Append(parameterType);
+                    notifications.AppendLine(">(_options))!);\n                    break;");
                 }
             }
         }
         // Emit every named model, including definitions not reachable from method signatures.
         foreach ((string name, JsonNode? schema) in _document["definitions"]!.AsObject().OrderBy(p => p.Key, StringComparer.Ordinal))
             if (schema != null && name is not ("ClientRequest" or "ClientNotification" or "ServerRequest" or "ServerNotification")) models.GetType(schema, name);
-        ContexorBuildResult result = models.Finish();
-        var files = new Dictionary<string, string>(result.Files, StringComparer.Ordinal)
-        {
-            [_options.ClientName + ".cs"] = RenderClient(methods, notifications, requests),
-            ["JsonRpcTransport.cs"] = SchemaEmitter.Template("JsonRpcTransport").Replace("@@NAMESPACE@@", _options.Namespace)
-        };
-        files["Abstract/I" + _options.ClientName + ".cs"] = SchemaEmitter.Template("IProtocolClient")
-            .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
-            .Replace("@@SIGNATURES@@", signatures.ToString());
+        ContexorBuildResult result = models.Finish(out Dictionary<string, string> files);
+        files[_options.ClientName + ".cs"] = RenderClient(methods, notifications, requests);
+        files["JsonRpcTransport.cs"] = SchemaEmitter.Template("JsonRpcTransport").Replace("@@NAMESPACE@@", _options.Namespace);
+        string contract = SchemaEmitter.Template("IProtocolClient")
+            .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName);
+        const string marker = "@@SIGNATURES@@";
+        int index = contract.IndexOf(marker, StringComparison.Ordinal);
+        files["Abstract/I" + _options.ClientName + ".cs"] = string.Concat(contract.AsSpan(0, index), signatures.AsSpan(), contract.AsSpan(index + marker.Length));
         foreach (string type in new[] { "IJsonRpcTransport", "StreamJsonRpcTransport", "WebSocketJsonRpcTransport", "JsonRpcException", "JsonRpcProtocolException" })
             files[(type == "IJsonRpcTransport" ? "Abstract/" : "") + type + ".cs"] = SchemaEmitter.Template(type).Replace("@@NAMESPACE@@", _options.Namespace);
         using var packages = new PooledStringBuilder(1024);
         foreach ((string package, string version) in result.RequiredPackages.OrderBy(p => p.Key, StringComparer.Ordinal))
-            packages.AppendLine("    <PackageReference Include=\"" + package + "\" Version=\"" + version + "\" />");
+        {
+            packages.Append("    <PackageReference Include=\"");
+            packages.Append(package);
+            packages.Append("\" Version=\"");
+            packages.Append(version);
+            packages.AppendLine("\" />");
+        }
         files[_options.ClientName + ".csproj"] = SchemaEmitter.Template("Project")
             .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
             .Replace("@@PACKAGES@@", packages.ToString().TrimEnd());
@@ -171,19 +217,25 @@ internal sealed class ProtocolEmitter
 
     private string RenderClient(PooledStringBuilder methods, PooledStringBuilder notifications, PooledStringBuilder requests)
     {
-        string template = SchemaEmitter.Template("ProtocolClient")
-            .Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CLIENT@@", _options.ClientName)
-            .Replace("@@VERSION@@", _options.OmitJsonRpcVersion ? "false" : "true");
+        string template = SchemaEmitter.Template("ProtocolClient");
         using var source = new PooledStringBuilder(template.Length + methods.Length + notifications.Length + requests.Length);
         int offset = 0;
-        foreach (string marker in new[] { "@@METHODS@@", "@@NOTIFICATIONS@@", "@@REQUESTS@@" })
+        int index;
+        while ((index = template.IndexOf("@@", offset, StringComparison.Ordinal)) >= 0)
         {
-            int index = template.IndexOf(marker, offset, StringComparison.Ordinal);
             source.Append(template.AsSpan(offset, index - offset));
-            if (marker == "@@METHODS@@") source.Append(methods.AsSpan());
-            else if (marker == "@@NOTIFICATIONS@@") source.Append(notifications.AsSpan());
-            else source.Append(requests.AsSpan());
-            offset = index + marker.Length;
+            int end = template.IndexOf("@@", index + 2, StringComparison.Ordinal);
+            switch (template.AsSpan(index + 2, end - index - 2))
+            {
+                case "NAMESPACE": source.Append(_options.Namespace); break;
+                case "CLIENT": source.Append(_options.ClientName); break;
+                case "VERSION": source.Append(_options.OmitJsonRpcVersion ? "false" : "true"); break;
+                case "METHODS": source.Append(methods.AsSpan()); break;
+                case "NOTIFICATIONS": source.Append(notifications.AsSpan()); break;
+                case "REQUESTS": source.Append(requests.AsSpan()); break;
+                default: throw new InvalidOperationException("Unknown protocol client template marker.");
+            }
+            offset = end + 2;
         }
 
         source.Append(template.AsSpan(offset));
@@ -205,7 +257,7 @@ internal sealed class ProtocolEmitter
         string? name = method?["const"]?.GetValue<string>() ?? (method?["enum"] is JsonArray { Count: 1 } values ? values[0]?.GetValue<string>() : null);
         return !string.IsNullOrWhiteSpace(name) ? name : throw new ArgumentException("Envelope method must be a single string enum or const.");
     }
-    private JsonNode ResponseSchema(string method, JsonNode? parameter)
+    private string ResponseSchemaName(string method, JsonNode? parameter)
     {
         JsonObject definitions = _document["definitions"]!.AsObject();
         string? name;
@@ -219,6 +271,6 @@ internal sealed class ProtocolEmitter
         }
         if (!definitions.ContainsKey(name))
             throw new ArgumentException("Cannot resolve response schema for '" + method + "' (expected " + name + "). Supply supplementary definitions and/or ResponseSchemaNames. A request is never inferred to be a notification.");
-        return new JsonObject { ["$ref"] = "#/definitions/" + name.Replace("~", "~0").Replace("/", "~1") };
+        return name;
     }
 }
